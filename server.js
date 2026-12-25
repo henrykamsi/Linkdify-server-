@@ -1,4 +1,5 @@
 import express from 'express';
+import storeRouter from './store.js';
 import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
@@ -22,7 +23,7 @@ const db = admin.firestore();
    ============================================================ */
 const app = express();
 app.use(helmet({ crossOriginResourcePolicy: false }));
-app.use(cors({ origin: '*', allowedHeaders: ['Content-Type', 'X-Developer', 'X-Package-Name', 'X-File-Name'] }));
+app.use(cors({ origin: '*', allowedHeaders: ['Authorization', 'Content-Type', 'X-Developer', 'X-Package-Name', 'X-File-Name'] }));
 app.use(express.json({ limit: '500mb' }));
 app.set('trust proxy', 1);
 
@@ -45,6 +46,7 @@ const uploadLimiter = rateLimit({
 });
 
 app.use(generalLimiter);
+app.use('/api/store', storeRouter);
 
 /* ============================================================
    HELPERS
