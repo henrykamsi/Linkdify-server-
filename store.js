@@ -4,6 +4,7 @@ import admin from 'firebase-admin';
 import fetch from 'node-fetch';
 import crypto from 'crypto';
 import fs from 'fs';
+import { aiSettings, listModels, useUnseal } from './ai.js';
 
 const ORIGIN = 'https://linkdifystore.henryglobaltech.name.ng';
 const FIRST_ADMIN = 'kamsih924@gmail.com';   // only used once, to claim the dashboard
@@ -74,6 +75,8 @@ async function mail(state, to, subject, text, replyTo) {
     return (await r.text()).trim() === 'sent';
   } catch { return false; }
 }
+
+useUnseal(unseal);
 
 const router = express.Router();
 const wrap = fn => async (req, res) => {
@@ -202,6 +205,54 @@ adminOnly('/reply', async (body, user, s) => {
   if (!t || !text) throw new Fail('Nothing to send');
   await addMessage(uid, 'admin', text, {});
   return { sent: await mail(s, t.email, 'Reply from HGT Linkdify Store', text + '\n\nReply in the store: ' + ORIGIN + '/?page=contact', user.email) };
+});
+
+/* AI settings: the key is saved encrypted and is never sent back to the browser. */
+const PROVIDERS = ['gemini', 'openai', 'claude', 'groq'];
+adminOnly('/ai/get', async () => { const c = await aiSettings(); return { provider: c.provider, model: c.model, dailyLimit: c.dailyLimit, hasKey: !!c.apiKey }; });
+async function keyFor(body) {
+  if (!PROVIDERS.includes(body.provider)) throw new Fail('Choose a provider');
+  const old = await aiSettings(), apiKey = String(body.apiKey || '').trim() || (old.provider === body.provider ? old.apiKey : '');
+  if (!apiKey) throw new Fail('Paste the API key for this provider');
+  return apiKey;
+}
+adminOnly('/ai/models', async body => {
+  const k = await keyFor(body);
+  try { return { models: await listModels(body.provider, k) }; } catch (e) { throw new Fail(e.message); }
+});
+adminOnly('/ai/save', async body => {
+  const apiKey = await keyFor(body), model = String(body.model || '').trim();
+  if (!model && body.provider !== 'gemini') throw new Fail('Choose a model');
+  await db().collection('admin_config').doc('ai_settings').set({ provider: body.provider, model, sealedKey: seal(apiKey),
+    dailyLimit: Math.max(1, Math.floor(Number(body.dailyLimit) || 20)), geminiApiKey: admin.firestore.FieldValue.delete() }, { merge: true });
+  return { ok: true };
+});
+
+/* knowledge base */
+adminOnly('/knowledge/list', async () => ({ list: rows(await db().collection('hgt_knowledge').get()) }));
+adminOnly('/knowledge/save', async body => {
+  const ref = db().collection('hgt_knowledge').doc(String(body.appId)), text = String(body.text || '').trim().slice(0, 8000);
+  if (text) await ref.set({ text, updatedAt: new Date() }); else await ref.delete();
+  return { ok: true };
+});
+
+/* reviews, trending and searches */
+adminOnly('/reviews/list', async () => ({ list: rows(await db().collection('reviews').limit(500).get()) }));
+adminOnly('/reviews/delete', async body => {
+  const ref = db().collection('reviews').doc(String(body.id)), snap = await ref.get();
+  if (!snap.exists) return { ok: true };
+  await ref.delete();
+  await db().collection('live_apps').doc(String(snap.data().appId)).update({ reviewCount: admin.firestore.FieldValue.increment(-1) }).catch(() => {});
+  return { ok: true };
+});
+adminOnly('/insights', async () => {
+  const since = new Date(Date.now() - 7 * 864e5);
+  const [events, searches] = await Promise.all([
+    db().collection('install_events').where('timestamp', '>', since).get(),
+    db().collection('search_log').orderBy('count', 'desc').limit(30).get()]);
+  const counts = {};
+  events.forEach(d => { const e = d.data(); if (e.event === 'success') counts[e.appId] = (counts[e.appId] || 0) + 1; });
+  return { trending: Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 20), searches: rows(searches) };
 });
 
 export default router;
