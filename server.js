@@ -1,5 +1,6 @@
 import express from 'express';
 import storeRouter from './store.js';
+import { aiSettings, askAI, knowledgeFor, NOT_SURE } from './ai.js';
 import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
@@ -388,7 +389,7 @@ app.post('/api/search-log', async (req, res) => {
     const ref = db.collection('search_log').doc(docId);
     const snap = await ref.get();
 
-    if (snap.exists()) {
+    if (snap.exists) {
       await ref.update({ count: admin.firestore.FieldValue.increment(1), lastSearch: new Date() });
     } else {
       await ref.set({ query: docId, count: 1, firstSearch: new Date(), lastSearch: new Date() });
@@ -528,19 +529,15 @@ app.post('/api/ai/chat', async (req, res) => {
     const usageRef = db.collection('ai_usage').doc(userId + '_' + today);
     const usageSnap = await usageRef.get();
     const count = usageSnap.exists ? (usageSnap.data().count || 0) : 0;
-    const DAILY_LIMIT = 20;
+    const cfg = await aiSettings();
+    if (!cfg.apiKey) return res.status(503).json({ error: 'AI is not set up yet.' });
+    const DAILY_LIMIT = cfg.dailyLimit;
     if (count >= DAILY_LIMIT) {
-      return res.status(429).json({ error: 'You have used your 20 daily AI messages. Come back tomorrow.' });
+      return res.status(429).json({ error: `You have used your ${DAILY_LIMIT} daily AI messages. Come back tomorrow.` });
     }
     await usageRef.set({
       userId, date: today, count: count + 1, lastUsed: new Date()
     }, { merge: true });
-
-    // Load Gemini key
-    const cfgSnap = await db.collection('admin_config').doc('ai_settings').get();
-    if (!cfgSnap.exists) return res.status(503).json({ error: 'AI not configured. Set admin_config/ai_settings.' });
-    const apiKey = cfgSnap.data().geminiApiKey;
-    if (!apiKey) return res.status(503).json({ error: 'No Gemini API key.' });
 
     // Load store context
     const appsSnap = await db.collection('live_apps')
@@ -612,68 +609,19 @@ Trending (last 7 days): ${JSON.stringify(trending)}
 ${userId ? 'User recently viewed: ' + JSON.stringify(userRecent) : ''}
 ${userId ? 'User wishlist: ' + JSON.stringify(userWishlist) : ''}
 
+APP KNOWLEDGE (written by the store owner):
+${await knowledgeFor(apps, String(message))}
+
 RULES:
 - Be helpful, short, and friendly.
-- When the user asks about an app, look it up in the data and give real numbers.
-- If you recommend an app, mention its name, downloads, and its averageRating (star rating) if available.
-- When users ask about the best app, compare by averageRating first, then download count.
+- Answer only from STORE DATA and APP KNOWLEDGE above. Never guess or invent features, data collection, sign-up steps or numbers.
+- If the answer is not there, reply: "${NOT_SURE}"
+- When you recommend an app, mention its name, downloads and star rating if available.
 - You can respond in English, Pidgin, Yoruba, Hausa, or Igbo.
-- Never make up apps that aren't in the data.
 - Keep replies under 150 words unless the user asks for detail.`;
 
-// Try multiple models in case some are overloaded
-const modelsToTry = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-2.5-flash'];
-let gemData = null;
-
-for (const modelName of modelsToTry) {
-  try {
-    const gemRes = await fetch(
-      'https://generativelanguage.googleapis.com/v1beta/interactions',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey
-        },
-        body: JSON.stringify({
-          model: modelName,
-          input: systemPrompt + '\n\nUSER: ' + message
-        })
-      }
-    );
-    const tempData = await gemRes.json();
-    if (tempData.steps && Array.isArray(tempData.steps)) {
-      gemData = tempData;
-      console.log('AI replied using model:', modelName);
-      break;
-    } else if (tempData.error) {
-      console.warn('Model', modelName, 'failed:', tempData.error.message);
-    }
-  } catch(e) {
-    console.warn('Model', modelName, 'error:', e.message);
-  }
-}
-
-if (!gemData) {
-  return res.status(503).json({ error: 'All Gemini models are busy. Please try again in a moment.' });
-}
-
-    // New response format: steps[].content[].text
-    let reply = '';
-    if (gemData.steps && Array.isArray(gemData.steps)) {
-      for (const step of gemData.steps) {
-        if (step.type === 'model_output' && Array.isArray(step.content)) {
-          for (const c of step.content) {
-            if (c.type === 'text' && c.text) reply += c.text;
-          }
-        }
-      }
-    }
-
-    if (!reply) {
-      console.warn('Gemini response:', JSON.stringify(gemData));
-      return res.status(500).json({ error: 'Gemini returned no reply.', details: gemData.error?.message || 'unknown' });
-    }
+    const reply = await askAI(cfg, systemPrompt, String(message).slice(0, 2000));
+    if (!reply) return res.status(500).json({ error: 'The AI returned no reply.' });
 
     await db.collection('ai_chats').add({
       userId: userId || 'anonymous',
@@ -700,20 +648,8 @@ app.post('/api/ai/check-limit', async (req, res) => {
     const snap = await ref.get();
 
     const count = snap.exists ? (snap.data().count || 0) : 0;
-    const limit = 20;
-
-    if (count >= limit) {
-      return res.json({ allowed: false, used: count, limit, remaining: 0 });
-    }
-
-    await ref.set({
-      userId,
-      date: today,
-      count: count + 1,
-      lastUsed: new Date()
-    }, { merge: true });
-
-    res.json({ allowed: true, used: count + 1, limit, remaining: limit - count - 1 });
+    const limit = (await aiSettings()).dailyLimit;
+    res.json({ allowed: count < limit, used: count, limit, remaining: Math.max(0, limit - count) });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -725,10 +661,8 @@ app.post('/api/ai/search-summary', async (req, res) => {
     const { query, matchingAppIds } = req.body;
     if (!query) return res.status(400).json({ error: 'query required' });
 
-    const cfgSnap = await db.collection('admin_config').doc('ai_settings').get();
-    if (!cfgSnap.exists) return res.json({ summary: '' });
-    const apiKey = cfgSnap.data().geminiApiKey;
-    if (!apiKey) return res.json({ summary: '' });
+    const cfg = await aiSettings();
+    if (!cfg.apiKey) return res.json({ summary: '' });
 
     const ids = Array.isArray(matchingAppIds) ? matchingAppIds.slice(0, 8) : [];
     const apps = [];
@@ -737,6 +671,7 @@ app.post('/api/ai/search-summary', async (req, res) => {
       if (d.exists) {
         const a = d.data();
         apps.push({
+          id: d.id,
           name: a.name,
           developer: a.developer || '',
           downloads: a.downloads || 0,
@@ -755,32 +690,7 @@ ${JSON.stringify(apps)}
 
 Write a 1-2 sentence summary recommending the best match. Mention the top app's name and its download count. Keep it under 40 words.`;
 
-    const gemRes = await fetch(
-      'https://generativelanguage.googleapis.com/v1beta/interactions',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey
-        },
-        body: JSON.stringify({
-          model: 'gemini-3.8-flash',
-          input: prompt
-        })
-      }
-    );
-    const gemData = await gemRes.json();
-
-    let summary = '';
-    if (gemData.steps && Array.isArray(gemData.steps)) {
-      for (const step of gemData.steps) {
-        if (step.type === 'model_output' && Array.isArray(step.content)) {
-          for (const c of step.content) {
-            if (c.type === 'text' && c.text) summary += c.text;
-          }
-        }
-      }
-    }
+    const summary = await askAI(cfg, `You summarise search results for an app store. Use only this data.\n${await knowledgeFor(apps, String(query))}`, prompt);
 
     res.json({ summary });
   } catch (e) {
@@ -873,10 +783,8 @@ app.post('/api/ai/generate-app-summary', async (req, res) => {
     const { appId } = req.body;
     if (!appId) return res.status(400).json({ error: 'appId required' });
 
-    const cfgSnap = await db.collection('admin_config').doc('ai_settings').get();
-    if (!cfgSnap.exists) return res.json({ summary: '' });
-    const apiKey = cfgSnap.data().geminiApiKey;
-    if (!apiKey) return res.json({ summary: '' });
+    const cfg = await aiSettings();
+    if (!cfg.apiKey) return res.json({ summary: '' });
 
     const appDoc = await db.collection('live_apps').doc(appId).get();
     if (!appDoc.exists) return res.status(404).json({ error: 'App not found' });
@@ -891,31 +799,7 @@ Description: ${a.description || 'No description'}
 
 Write 2 sentences a user would see on the app detail page. Keep under 40 words.`;
 
-    const modelsToTry = ['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-2.5-flash'];
-    let summary = '';
-    for (const modelName of modelsToTry) {
-      try {
-        const gemRes = await fetch(
-          'https://generativelanguage.googleapis.com/v1beta/interactions',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-            body: JSON.stringify({ model: modelName, input: prompt })
-          }
-        );
-        const gemData = await gemRes.json();
-        if (gemData.steps && Array.isArray(gemData.steps)) {
-          for (const step of gemData.steps) {
-            if (step.type === 'model_output' && Array.isArray(step.content)) {
-              for (const c of step.content) {
-                if (c.type === 'text' && c.text) summary += c.text;
-              }
-            }
-          }
-          if (summary) break;
-        }
-      } catch(e) { console.warn('Summary model', modelName, 'error:', e.message); }
-    }
+    const summary = await askAI(cfg, 'You write short app store listings.', prompt);
 
     if (summary) {
       await db.collection('live_apps').doc(appId).update({ aiSummary: summary });
